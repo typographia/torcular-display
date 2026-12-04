@@ -12,6 +12,9 @@ pub mod cmyk;
 pub mod cmyk_icc;
 pub mod debug;
 pub mod icc;
+pub mod viewport;
+
+pub use viewport::{Affine, Viewport};
 
 /// The ICC version lcms sees for pdfium's conversion target.  pdfium always
 /// converts into a v4 sRGB profile (`cmsCreate_sRGBProfile`), so the default
