@@ -10,6 +10,7 @@ use torcular_layout::{Point, Rect};
 
 pub mod cmyk;
 pub mod cmyk_icc;
+pub mod debug;
 pub mod icc;
 
 /// The ICC version lcms sees for pdfium's conversion target.  pdfium always
