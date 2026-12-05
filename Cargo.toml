@@ -1,18 +1,22 @@
 [package]
 name = "torcular-display"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "PDF display list: paint operators, colour, images and glyphs assembled from layout facts."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-display"
+rust-version = "1.88"
 
 [dependencies]
-torcular-layout = { path = "../torcular-layout" }
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
 # Colour/ICC conversion and the embedded-profile probe run while the list is
 # built, so the decoders live here rather than in a raster backend.
 jpeg-decoder = "0.3"
-hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std"] }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
 serde_json = "1"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
