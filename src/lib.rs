@@ -1014,3 +1014,16 @@ fn image_estimated_bytes(image: &ImageData, seen: &mut std::collections::HashSet
     }
     bytes
 }
+
+/// Rasterises an image XObject's samples to straight RGBA8.
+///
+/// The trait lives in the IR crate because both the interpreter (L2, which
+/// extracts images) and the rasteriser (L3, which owns the codecs) depend on
+/// it: content therefore never depends on render, and a host wires the
+/// renderer's implementation in through `&dyn ImageRasterizer`.
+pub trait ImageRasterizer {
+    /// Decode `image` to `(width, height, rgba8)`, honouring `intent` and
+    /// `bpc` exactly as the page rasteriser does.  `None` means the codec
+    /// could not decode the payload (or the image is over the decode budget).
+    fn decode(&self, image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)>;
+}
