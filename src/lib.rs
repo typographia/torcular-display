@@ -931,7 +931,12 @@ impl DisplayList {
                     bytes += font.capacity() + text.capacity();
                 }
                 DrawOp::Glyph { face, .. } => {
-                    bytes += face.capacity() * std::mem::size_of::<u8>();
+                    // Every glyph op shares the font program's Arc; count the
+                    // bytes once or a 4500-glyph page looks like hundreds of
+                    // megabytes and the page cache evicts far too early.
+                    if seen.insert(Arc::as_ptr(face) as *const () as usize) {
+                        bytes += face.capacity() * std::mem::size_of::<u8>();
+                    }
                 }
                 DrawOp::Image { image, .. } => {
                     bytes += image_estimated_bytes(image, seen);
