@@ -67,6 +67,12 @@ pub struct IccTransform {
     /// a 16-bit Lab2 transform, so its value can differ from this one by
     /// about 1e-5 XYZ.
     black: [f32; 3],
+    /// The shaper round-trips every 8-bit sRGB value to itself (within one
+    /// step), i.e. the source space *is* the sRGB target.  Device RGB bytes
+    /// can then be used directly: the document's /OutputIntent says they are
+    /// already in the output space, and the per-pixel TRC/matrix/encode chain
+    /// is pure overhead on every image scan.
+    identity: bool,
 }
 
 /// The sRGB encode table is profile-independent; build it once per process.
@@ -157,8 +163,31 @@ impl IccTransform {
             curves,
             matrix,
             black: [0.0; 3],
+            identity: false,
         };
         transform.black = transform.detect_black_point();
+        // Detect the common "device RGB is sRGB" profile (an sRGB
+        // /OutputIntent) by round-tripping a 16x16x16 grid.  A step of at
+        // most one 8-bit level is treated as identity: the residual is the
+        // matrix/TRC table round-off, not a real colour difference.
+        let mut identity = true;
+        'grid: for red in (0..=255u8).step_by(17) {
+            for green in (0..=255u8).step_by(17) {
+                for blue in (0..=255u8).step_by(17) {
+                    let rgb = [red, green, blue];
+                    let out = transform.apply_with_policy(rgb, 0, Bpc::Off);
+                    if out
+                        .iter()
+                        .zip(rgb)
+                        .any(|(value, source)| value.abs_diff(source) > 1)
+                    {
+                        identity = false;
+                        break 'grid;
+                    }
+                }
+            }
+        }
+        transform.identity = identity;
         transform
     }
 
@@ -178,6 +207,9 @@ impl IccTransform {
     /// `ComputeBlackPointCompensation` (cmscnvrt.c:169-199, applied in
     /// AddConversion as the XYZ -> XYZ stage of the link).
     pub fn apply_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
+        if self.identity {
+            return rgb;
+        }
         let xyz = self.xyz_with_policy(rgb, intent, bpc);
         let mut out = [0u8; 3];
         for (channel, value) in out.iter_mut().enumerate() {
