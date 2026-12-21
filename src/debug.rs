@@ -157,16 +157,20 @@ fn detail(op: &DrawOp) -> String {
         } => format!(
             "fill={} stroke={} w={width:.2} eo={even_odd} glyph={} blend={blend:?}",
             hex_colour(*fill),
-            hex_colour(*stroke),
+            hex_colour(stroke.as_deref().copied()),
             glyph.is_some()
         ),
         DrawOp::GlyphPath {
-            fill, blend, bbox, origin, ..
+            fill,
+            blend,
+            bbox,
+            glyph,
+            ..
         } => format!(
             "glyph-path fill={} blend={blend:?} origin=({},{}) bbox={}",
             hex_colour(*fill),
-            origin.x as f64 / 1.0e6,
-            origin.y as f64 / 1.0e6,
+            glyph.origin.x as f64 / 1.0e6,
+            glyph.origin.y as f64 / 1.0e6,
             fmt_bbox(bbox)
         ),
         DrawOp::Glyph {
@@ -274,19 +278,19 @@ fn hash_op(op: &DrawOp, hasher: &mut Hasher) {
                 }
             }
             hasher.colour(*fill);
-            hasher.colour(*stroke);
+            hasher.colour(stroke.as_deref().copied());
             hasher.f32(*width);
             hasher.byte(u8::from(*even_odd));
             hasher.blend(*blend);
         }
         DrawOp::GlyphPath {
             outline,
-            origin,
             fill,
             blend,
             glyph,
             ..
         } => {
+            let origin = glyph.origin;
             hasher.u64(outline.segments.len() as u64);
             for segment in &outline.segments {
                 match segment {

@@ -617,8 +617,8 @@ const CLIP_OP_CLOSE: u8 = 3;
 /// roughly half the memory of the old vector on real clip paths.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipPath {
-    ops: Vec<u8>,
-    points: Vec<ClipPoint>,
+    ops: Box<[u8]>,
+    points: Box<[ClipPoint]>,
 }
 
 impl ClipPath {
@@ -656,7 +656,10 @@ impl ClipPath {
                 PathSegment::Close => ops.push(CLIP_OP_CLOSE),
             }
         }
-        Self { ops, points }
+        Self {
+            ops: ops.into_boxed_slice(),
+            points: points.into_boxed_slice(),
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = PathSegment<ClipPoint>> + '_ {
@@ -699,8 +702,7 @@ impl ClipPath {
 
     /// Heap bytes retained by the command and point buffers.
     pub fn allocated_bytes(&self) -> usize {
-        self.ops.capacity()
-            + self.points.capacity() * std::mem::size_of::<ClipPoint>()
+        self.ops.len() + self.points.len() * std::mem::size_of::<ClipPoint>()
     }
 }
 
@@ -820,7 +822,10 @@ pub enum DrawOp {
         segments: Vec<PathSegment>,
         bbox: Rect,
         fill: Option<[f32; 4]>,
-        stroke: Option<[f32; 4]>,
+        /// Boxed because most paths are fill-only; keeping the rare stroke
+        /// colour inline pushed `DrawOp` to 120 bytes (the enum tag fits in a
+        /// pointer niche once every variant is <= 112 bytes).
+        stroke: Option<Box<[f32; 4]>>,
         width: f32,
         /// Cap/join/miter/dash; `None` means the PDF defaults.
         stroke_style: Option<Arc<StrokeStyle>>,
@@ -841,11 +846,11 @@ pub enum DrawOp {
         blend: BlendMode,
     },
     /// Fill-only glyph drawn from a shared, origin-normalised outline.
-    /// `origin` places the outline in page space; the same `outline` Arc is
-    /// reused by every occurrence of the glyph at the same size/rotation.
+    /// `glyph.origin` places the outline in page space; the same `outline`
+    /// Arc is reused by every occurrence of the glyph at the same
+    /// size/rotation.
     GlyphPath {
         outline: Arc<GlyphOutline>,
-        origin: Point,
         bbox: Rect,
         fill: Option<[f32; 4]>,
         blend: BlendMode,
