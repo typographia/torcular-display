@@ -663,6 +663,9 @@ impl From<Vec<PathSegment>> for ClipPath {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GlyphOutline {
     pub segments: Vec<PathSegment<ClipPoint>>,
+    /// Hash of the outline normalised to its origin (same value as
+    /// `GlyphSnap::shape`), computed once when the outline is interned.
+    pub shape: u64,
 }
 
 /// Stroke line cap (PDF `J`).
