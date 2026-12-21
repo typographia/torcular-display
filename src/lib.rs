@@ -571,16 +571,90 @@ pub struct TilingPatternData {
 }
 
 /// One segment of a path in PDF user space.
+///
+/// `P` defaults to the fixed-point [`Point`] the layout and writer use.  A
+/// clip path is rendering-only and never written back, so `DrawOp::Clip`
+/// stores it with [`ClipPoint`] (two `f32`s): half the bytes of the `i64`
+/// micro-point form, with exactly the precision the rasteriser consumes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PathSegment {
-    MoveTo(Point),
-    LineTo(Point),
+pub enum PathSegment<P = Point> {
+    MoveTo(P),
+    LineTo(P),
     CubicTo {
-        control1: Point,
-        control2: Point,
-        to: Point,
+        control1: P,
+        control2: P,
+        to: P,
     },
     Close,
+}
+
+/// A page-space point for a rendering-only clip path, in PDF points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl From<Point> for ClipPoint {
+    fn from(point: Point) -> Self {
+        Self {
+            x: point.x as f32 / 1_000_000.0,
+            y: point.y as f32 / 1_000_000.0,
+        }
+    }
+}
+
+/// A clip path in compact `f32` page coordinates.  Built from the
+/// fixed-point path once when the display list is recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipPath {
+    segments: Vec<PathSegment<ClipPoint>>,
+}
+
+impl ClipPath {
+    pub fn from_segments(segments: &[PathSegment]) -> Self {
+        Self {
+            segments: segments
+                .iter()
+                .map(|segment| match segment {
+                    PathSegment::MoveTo(point) => PathSegment::MoveTo((*point).into()),
+                    PathSegment::LineTo(point) => PathSegment::LineTo((*point).into()),
+                    PathSegment::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    } => PathSegment::CubicTo {
+                        control1: (*control1).into(),
+                        control2: (*control2).into(),
+                        to: (*to).into(),
+                    },
+                    PathSegment::Close => PathSegment::Close,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[PathSegment<ClipPoint>] {
+        &self.segments
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.segments.len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.segments.capacity()
+    }
+}
+
+impl From<Vec<PathSegment>> for ClipPath {
+    fn from(segments: Vec<PathSegment>) -> Self {
+        Self::from_segments(&segments)
+    }
 }
 
 /// Stroke line cap (PDF `J`).
@@ -844,7 +918,8 @@ pub enum DrawOp {
     /// `segments` when present).
     Clip {
         bbox: Rect,
-        segments: Vec<PathSegment>,
+        /// Compact rendering-only path (f32 page points).
+        segments: ClipPath,
         /// `W*` clips with the even-odd rule; `W` uses nonzero winding.
         even_odd: bool,
         /// Clip to the *stroke band* of `segments` instead of its fill.  This
@@ -978,7 +1053,8 @@ impl DisplayList {
                     ops,
                     ..
                 } => {
-                    bytes += segments.capacity() * std::mem::size_of::<PathSegment>();
+                    bytes +=
+                        segments.capacity() * std::mem::size_of::<PathSegment<ClipPoint>>();
                     if let Some(stroke) = stroke {
                         bytes += std::mem::size_of::<ClipStroke>();
                         if let Some(style) = &stroke.style {
