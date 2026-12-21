@@ -604,50 +604,103 @@ impl From<Point> for ClipPoint {
     }
 }
 
+const CLIP_OP_MOVE: u8 = 0;
+const CLIP_OP_LINE: u8 = 1;
+const CLIP_OP_CUBIC: u8 = 2;
+const CLIP_OP_CLOSE: u8 = 3;
+
 /// A clip path in compact `f32` page coordinates.  Built from the
-/// fixed-point path once when the display list is recorded.
+/// fixed-point path once when the display list is recorded.  Instead of a
+/// `PathSegment` per command (28 bytes, with an enum tag and padding for the
+/// unused cubic points on every line), the path is a byte command stream plus
+/// a packed point list: one byte per segment and 8 bytes per point, which is
+/// roughly half the memory of the old vector on real clip paths.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipPath {
-    segments: Vec<PathSegment<ClipPoint>>,
+    ops: Vec<u8>,
+    points: Vec<ClipPoint>,
 }
 
 impl ClipPath {
     pub fn from_segments(segments: &[PathSegment]) -> Self {
-        Self {
-            segments: segments
-                .iter()
-                .map(|segment| match segment {
-                    PathSegment::MoveTo(point) => PathSegment::MoveTo((*point).into()),
-                    PathSegment::LineTo(point) => PathSegment::LineTo((*point).into()),
-                    PathSegment::CubicTo {
-                        control1,
-                        control2,
-                        to,
-                    } => PathSegment::CubicTo {
-                        control1: (*control1).into(),
-                        control2: (*control2).into(),
-                        to: (*to).into(),
-                    },
-                    PathSegment::Close => PathSegment::Close,
-                })
-                .collect(),
+        let point_count = segments
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::MoveTo(_) | PathSegment::LineTo(_) => 1,
+                PathSegment::CubicTo { .. } => 3,
+                PathSegment::Close => 0,
+            })
+            .sum::<usize>();
+        let mut ops = Vec::with_capacity(segments.len());
+        let mut points = Vec::with_capacity(point_count);
+        for segment in segments {
+            match segment {
+                PathSegment::MoveTo(point) => {
+                    ops.push(CLIP_OP_MOVE);
+                    points.push((*point).into());
+                }
+                PathSegment::LineTo(point) => {
+                    ops.push(CLIP_OP_LINE);
+                    points.push((*point).into());
+                }
+                PathSegment::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => {
+                    ops.push(CLIP_OP_CUBIC);
+                    points.push((*control1).into());
+                    points.push((*control2).into());
+                    points.push((*to).into());
+                }
+                PathSegment::Close => ops.push(CLIP_OP_CLOSE),
+            }
         }
+        Self { ops, points }
     }
 
-    pub fn as_slice(&self) -> &[PathSegment<ClipPoint>] {
-        &self.segments
+    pub fn iter(&self) -> impl Iterator<Item = PathSegment<ClipPoint>> + '_ {
+        let points = &self.points;
+        let mut point_index = 0usize;
+        self.ops.iter().map(move |op| {
+            let point = |index: usize| points[index];
+            match *op {
+                CLIP_OP_MOVE => {
+                    let value = PathSegment::MoveTo(point(point_index));
+                    point_index += 1;
+                    value
+                }
+                CLIP_OP_LINE => {
+                    let value = PathSegment::LineTo(point(point_index));
+                    point_index += 1;
+                    value
+                }
+                CLIP_OP_CUBIC => {
+                    let value = PathSegment::CubicTo {
+                        control1: point(point_index),
+                        control2: point(point_index + 1),
+                        to: point(point_index + 2),
+                    };
+                    point_index += 3;
+                    value
+                }
+                _ => PathSegment::Close,
+            }
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.segments.is_empty()
+        self.ops.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.segments.len()
+        self.ops.len()
     }
 
-    pub fn capacity(&self) -> usize {
-        self.segments.capacity()
+    /// Heap bytes retained by the command and point buffers.
+    pub fn allocated_bytes(&self) -> usize {
+        self.ops.capacity()
+            + self.points.capacity() * std::mem::size_of::<ClipPoint>()
     }
 }
 
@@ -1087,8 +1140,7 @@ impl DisplayList {
                     ops,
                     ..
                 } => {
-                    bytes +=
-                        segments.capacity() * std::mem::size_of::<PathSegment<ClipPoint>>();
+                    bytes += segments.allocated_bytes();
                     if let Some(stroke) = stroke {
                         bytes += std::mem::size_of::<ClipStroke>();
                         if let Some(style) = &stroke.style {
@@ -1141,4 +1193,46 @@ pub trait ImageRasterizer {
     /// `bpc` exactly as the page rasteriser does.  `None` means the codec
     /// could not decode the payload (or the image is over the decode budget).
     fn decode(&self, image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)>;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_clip_path_round_trips_segments() {
+        let source = vec![
+            PathSegment::MoveTo(Point::new(1_000_000, 2_000_000)),
+            PathSegment::LineTo(Point::new(3_000_000, 2_000_000)),
+            PathSegment::LineTo(Point::new(3_000_000, 4_000_000)),
+            PathSegment::CubicTo {
+                control1: Point::new(2_500_000, 5_000_000),
+                control2: Point::new(2_000_000, 5_000_000),
+                to: Point::new(1_500_000, 4_500_000),
+            },
+            PathSegment::LineTo(Point::new(1_000_000, 4_000_000)),
+            PathSegment::Close,
+        ];
+        let clip = ClipPath::from_segments(&source);
+        assert_eq!(clip.len(), source.len());
+        let expected: Vec<PathSegment<ClipPoint>> = source
+            .iter()
+            .map(|segment| match segment {
+                PathSegment::MoveTo(point) => PathSegment::MoveTo((*point).into()),
+                PathSegment::LineTo(point) => PathSegment::LineTo((*point).into()),
+                PathSegment::CubicTo {
+                    control1,
+                    control2,
+                    to,
+                } => PathSegment::CubicTo {
+                    control1: (*control1).into(),
+                    control2: (*control2).into(),
+                    to: (*to).into(),
+                },
+                PathSegment::Close => PathSegment::Close,
+            })
+            .collect();
+        assert_eq!(clip.iter().collect::<Vec<_>>(), expected);
+        let old_bytes = source.len() * std::mem::size_of::<PathSegment<ClipPoint>>();
+        assert!(clip.allocated_bytes() < old_bytes, "{} vs {old_bytes}", clip.allocated_bytes());
+    }
 }
