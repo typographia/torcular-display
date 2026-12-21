@@ -826,7 +826,10 @@ pub enum DrawOp {
         stroke_style: Option<Arc<StrokeStyle>>,
         even_odd: bool,
         /// Bitmap-glyph snapping data (fill-only text below 50 device px).
-        glyph: Option<GlyphSnap>,
+        /// Boxed because a Path op almost never carries one (fill-only text
+        /// uses GlyphPath) and the inline value was the largest field in the
+        /// whole DrawOp enum.
+        glyph: Option<Box<GlyphSnap>>,
         /// pdfium's fill_options.rect_aa for this path.  A Type3 CharProc is
         /// rendered with it set (cpdf_renderstatus.cpp:1043), which keeps a
         /// filled rectangle antialiased instead of snapping its edges to
