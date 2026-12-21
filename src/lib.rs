@@ -709,6 +709,11 @@ pub struct GlyphSnap {
     /// Effective font size in page points; text above 50 device pixels is
     /// drawn as an outline without origin snapping.
     pub size: f32,
+    /// Hash of the glyph outline translated so `origin` is at (0, 0), taken
+    /// over the page-space segments.  The same glyph at the same scale and
+    /// rotation has the same hash wherever it appears on the page, letting a
+    /// renderer cache its raster; 0 disables caching (hand-built snaps).
+    pub shape: u64,
 }
 
 /// The non-width part of the stroking parameters (PDF `J`, `j`, `M`, `d`).
