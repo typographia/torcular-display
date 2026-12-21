@@ -104,6 +104,7 @@ fn fmt_bbox(rect: &Rect) -> String {
 fn kind(op: &DrawOp) -> &'static str {
     match op {
         DrawOp::Path { .. } => "Path",
+        DrawOp::GlyphPath { .. } => "GlyphPath",
         DrawOp::Glyph { .. } => "Glyph",
         DrawOp::GlyphRun { .. } => "GlyphRun",
         DrawOp::Image { .. } => "Image",
@@ -120,6 +121,7 @@ fn kind(op: &DrawOp) -> &'static str {
 fn bbox_of(op: &DrawOp) -> Option<Rect> {
     match op {
         DrawOp::Path { bbox, .. }
+        | DrawOp::GlyphPath { bbox, .. }
         | DrawOp::Glyph { bbox, .. }
         | DrawOp::GlyphRun { bbox, .. }
         | DrawOp::Image { bbox, .. }
@@ -157,6 +159,15 @@ fn detail(op: &DrawOp) -> String {
             hex_colour(*fill),
             hex_colour(*stroke),
             glyph.is_some()
+        ),
+        DrawOp::GlyphPath {
+            fill, blend, bbox, origin, ..
+        } => format!(
+            "glyph-path fill={} blend={blend:?} origin=({},{}) bbox={}",
+            hex_colour(*fill),
+            origin.x as f64 / 1.0e6,
+            origin.y as f64 / 1.0e6,
+            fmt_bbox(bbox)
         ),
         DrawOp::Glyph {
             gid, fill, blend, ..
@@ -267,6 +278,47 @@ fn hash_op(op: &DrawOp, hasher: &mut Hasher) {
             hasher.f32(*width);
             hasher.byte(u8::from(*even_odd));
             hasher.blend(*blend);
+        }
+        DrawOp::GlyphPath {
+            outline,
+            origin,
+            fill,
+            blend,
+            glyph,
+            ..
+        } => {
+            hasher.u64(outline.segments.len() as u64);
+            for segment in &outline.segments {
+                match segment {
+                    crate::PathSegment::MoveTo(p) => {
+                        hasher.byte(0);
+                        hasher.u64(p.x.to_bits() as u64);
+                        hasher.u64(p.y.to_bits() as u64);
+                    }
+                    crate::PathSegment::LineTo(p) => {
+                        hasher.byte(1);
+                        hasher.u64(p.x.to_bits() as u64);
+                        hasher.u64(p.y.to_bits() as u64);
+                    }
+                    crate::PathSegment::CubicTo {
+                        control1,
+                        control2,
+                        to,
+                    } => {
+                        hasher.byte(2);
+                        for point in [control1, control2, to] {
+                            hasher.u64(point.x.to_bits() as u64);
+                            hasher.u64(point.y.to_bits() as u64);
+                        }
+                    }
+                    crate::PathSegment::Close => hasher.byte(3),
+                }
+            }
+            hasher.u64(origin.x as u64);
+            hasher.u64(origin.y as u64);
+            hasher.colour(*fill);
+            hasher.blend(*blend);
+            hasher.u64(glyph.shape);
         }
         DrawOp::Glyph {
             gid, fill, blend, ..

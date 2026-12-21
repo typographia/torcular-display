@@ -657,6 +657,14 @@ impl From<Vec<PathSegment>> for ClipPath {
     }
 }
 
+/// A glyph outline normalised to its origin, in page points.  Fill-only text
+/// shares one of these across occurrences of the same glyph at the same
+/// scale/rotation instead of storing a segment vector per glyph.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlyphOutline {
+    pub segments: Vec<PathSegment<ClipPoint>>,
+}
+
 /// Stroke line cap (PDF `J`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrokeCap {
@@ -772,6 +780,17 @@ pub enum DrawOp {
         /// operation blends against the current backdrop directly — the
         /// enclosing group buffer — not against a fresh isolated group.
         blend: BlendMode,
+    },
+    /// Fill-only glyph drawn from a shared, origin-normalised outline.
+    /// `origin` places the outline in page space; the same `outline` Arc is
+    /// reused by every occurrence of the glyph at the same size/rotation.
+    GlyphPath {
+        outline: Arc<GlyphOutline>,
+        origin: Point,
+        bbox: Rect,
+        fill: Option<[f32; 4]>,
+        blend: BlendMode,
+        glyph: GlyphSnap,
     },
     /// A fill-only glyph rasterised by FreeType at device resolution.
     /// `linear` maps em units to page space and `origin` is the glyph's
@@ -949,6 +968,7 @@ impl DrawOp {
     pub fn bbox(&self) -> Rect {
         match self {
             Self::Path { bbox, .. }
+            | Self::GlyphPath { bbox, .. }
             | Self::Image { bbox, .. }
             | Self::Shading { bbox, .. }
             | Self::TilingPattern { bbox, .. }
@@ -996,6 +1016,12 @@ impl DisplayList {
         let mut bytes = capacity * std::mem::size_of::<DrawOp>();
         for op in ops {
             match op {
+                DrawOp::GlyphPath { outline, .. } => {
+                    if seen.insert(Arc::as_ptr(outline) as *const () as usize) {
+                        bytes += outline.segments.capacity()
+                            * std::mem::size_of::<PathSegment<ClipPoint>>();
+                    }
+                }
                 DrawOp::Path {
                     segments,
                     stroke_style,
