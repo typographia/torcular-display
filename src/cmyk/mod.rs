@@ -6,7 +6,6 @@
 // license.  Keeping the same sample grid and interpolation makes DeviceCMYK
 // shadings and images match the pdfium raster oracle.
 
-
 mod table;
 
 use table::sample_at;

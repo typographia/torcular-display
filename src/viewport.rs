@@ -146,14 +146,7 @@ impl Viewport {
         if self.rotate == 0 {
             let sx = self.pixel_width() as f32 / self.width;
             let sy = self.pixel_height() as f32 / self.height;
-            return Affine::from_row(
-                sx,
-                0.0,
-                0.0,
-                -sy,
-                -self.x * sx,
-                (self.y + self.height) * sy,
-            );
+            return Affine::from_row(sx, 0.0, 0.0, -sy, -self.x * sx, (self.y + self.height) * sy);
         }
         // Rotated pages mix the two page axes, so the uniform dpi scale stays
         // until the rotation branch is measured against pdfium page by page.

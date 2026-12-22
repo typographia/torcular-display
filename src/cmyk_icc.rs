@@ -307,7 +307,10 @@ impl CmykIccTransform {
 
     /// PCS Lab -> device CMYK under a Bpc policy.
     pub fn from_pcs_with_policy(&self, lab: [f32; 3], intent: u8, bpc: Bpc) -> Option<[u8; 4]> {
-        Some(self.from_pcs_f32_with_policy(lab, intent, bpc)?.map(quantize))
+        Some(
+            self.from_pcs_f32_with_policy(lab, intent, bpc)?
+                .map(quantize),
+        )
     }
 
     /// Float-output counterpart of [from_pcs_with_policy]: the B2A table's
@@ -1050,7 +1053,10 @@ mod tests {
             transform.apply_with_options([0, 0, 0, 0], 0, false),
             transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Off)
         );
-        assert_ne!(transform.apply([0, 0, 0, 0]), transform.apply_with_options([0, 0, 0, 0], 0, false));
+        assert_ne!(
+            transform.apply([0, 0, 0, 0]),
+            transform.apply_with_options([0, 0, 0, 0], 0, false)
+        );
     }
 
     #[test]
@@ -1396,8 +1402,7 @@ mod tests {
         assert!(ps.version >= 0x0400_0000, "ps_cmyk must be v4");
         assert!(def.version < 0x0400_0000, "default_cmyk must be v2");
         let cmyk = [51, 102, 153, 204];
-        let into_v4 =
-            CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::Default).unwrap();
+        let into_v4 = CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::Default).unwrap();
         assert_eq!(
             into_v4,
             CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::On).unwrap()
@@ -1406,8 +1411,7 @@ mod tests {
             into_v4,
             CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::Off).unwrap()
         );
-        let into_v2 =
-            CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Default).unwrap();
+        let into_v2 = CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Default).unwrap();
         assert_eq!(
             into_v2,
             CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Off).unwrap()

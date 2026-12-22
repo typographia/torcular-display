@@ -219,13 +219,17 @@ fn detail(op: &DrawOp) -> String {
         DrawOp::CmykGroup { alpha, blend, .. } => {
             format!("alpha={alpha:.2} blend={blend:?}")
         }
-        DrawOp::SoftMask { luminance, blend, .. } => {
+        DrawOp::SoftMask {
+            luminance, blend, ..
+        } => {
             format!("luminance={luminance} blend={blend:?}")
         }
         DrawOp::StencilMask { alpha, blend, .. } => {
             format!("alpha={alpha:.2} blend={blend:?}")
         }
-        DrawOp::Clip { even_odd, stroke, .. } => {
+        DrawOp::Clip {
+            even_odd, stroke, ..
+        } => {
             format!("eo={even_odd} stroke={}", stroke.is_some())
         }
     }
@@ -389,14 +393,25 @@ fn hash_op(op: &DrawOp, hasher: &mut Hasher) {
                 hash_op(child, hasher);
             }
         }
-        DrawOp::CmykGroup { alpha, blend, cmy, k, .. } => {
+        DrawOp::CmykGroup {
+            alpha,
+            blend,
+            cmy,
+            k,
+            ..
+        } => {
             hasher.f32(*alpha);
             hasher.blend(*blend);
             for child in cmy.iter().chain(k.iter()) {
                 hash_op(child, hasher);
             }
         }
-        DrawOp::SoftMask { luminance, blend, ops, .. } => {
+        DrawOp::SoftMask {
+            luminance,
+            blend,
+            ops,
+            ..
+        } => {
             hasher.byte(u8::from(*luminance));
             hasher.blend(*blend);
             for child in ops {
