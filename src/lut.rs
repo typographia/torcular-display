@@ -103,35 +103,44 @@ impl Lut {
 
     /// Runs the stage sequence on a normalised input vector.
     pub(crate) fn eval(&self, input: &[f32]) -> Vec<f32> {
-        let mut value = input.to_vec();
+        let mut out = [0.0f32; 4];
+        let len = self.eval_into(input, &mut out);
+        out[..len].to_vec()
+    }
+
+    /// Allocation-free evaluation into a four-channel stack buffer.  Returns
+    /// the valid output channel count.  Parsed LUTs have at most four input
+    /// and output channels (valid_channels in this module).
+    pub(crate) fn eval_into(&self, input: &[f32], out: &mut [f32; 4]) -> usize {
+        let mut value = [0.0f32; 4];
+        let mut len = input.len().min(4);
+        value[..len].copy_from_slice(&input[..len]);
         for stage in &self.stages {
             match stage {
                 Stage::Curves(curves) => {
-                    for (channel, curve) in curves.iter().enumerate() {
-                        if let Some(slot) = value.get_mut(channel) {
-                            *slot = curve.eval(*slot).clamp(0.0, 1.0);
-                        }
+                    for (channel, curve) in curves.iter().enumerate().take(len) {
+                        value[channel] = curve.eval(value[channel]).clamp(0.0, 1.0);
                     }
                 }
                 Stage::MpeCurves(curves) => {
-                    for (channel, curve) in curves.iter().enumerate() {
-                        if let Some(slot) = value.get_mut(channel) {
-                            *slot = curve.eval(*slot);
-                        }
+                    for (channel, curve) in curves.iter().enumerate().take(len) {
+                        value[channel] = curve.eval(value[channel]);
                     }
                 }
-                Stage::Clut(clut) => value = clut.eval(&value),
+                Stage::Clut(clut) => {
+                    let mut next = [0.0f32; 4];
+                    len = clut.eval_into(&value[..len], &mut next);
+                    value[..len].copy_from_slice(&next[..len]);
+                }
                 Stage::Matrix(matrix) => {
-                    let xyz = [
-                        value.first().copied().unwrap_or(0.0),
-                        value.get(1).copied().unwrap_or(0.0),
-                        value.get(2).copied().unwrap_or(0.0),
-                    ];
-                    value = matrix.apply(xyz).to_vec();
+                    let mapped = matrix.apply([value[0], value[1], value[2]]);
+                    value[..3].copy_from_slice(&mapped);
+                    len = 3;
                 }
             }
         }
-        value
+        out[..len].copy_from_slice(&value[..len]);
+        len
     }
 
     /// Replays the stage sequence the way lcms evaluates an integer tag in
@@ -214,12 +223,21 @@ impl Lut {
 
     /// PCS Lab -> normalised pipeline input.
     pub(crate) fn encode_pcs(&self, lab: [f32; 3]) -> Vec<f32> {
+        let mut out = [0.0f32; 4];
+        let len = self.encode_pcs_into(lab, &mut out);
+        out[..len].to_vec()
+    }
+
+    /// Allocation-free PCS encoding into a three-channel stack buffer.
+    pub(crate) fn encode_pcs_into(&self, lab: [f32; 3], out: &mut [f32; 4]) -> usize {
         if self.pcs_float {
-            return if self.pcs_lab {
-                lab.to_vec()
+            let value = if self.pcs_lab {
+                lab
             } else {
-                lab_d50_to_xyz(lab).to_vec()
+                lab_d50_to_xyz(lab)
             };
+            out[..3].copy_from_slice(&value);
+            return 3;
         }
         let code = if self.pcs_lab {
             if self.lab_v4 {
@@ -239,17 +257,18 @@ impl Lut {
             let xyz = lab_d50_to_xyz(lab);
             [xyz[0] * 32768.0, xyz[1] * 32768.0, xyz[2] * 32768.0]
         };
-        code.iter()
-            .map(|value| value.clamp(0.0, 65535.0) / self.code_scale)
-            .collect()
+        for (slot, value) in out.iter_mut().zip(code) {
+            *slot = value.clamp(0.0, 65535.0) / self.code_scale;
+        }
+        3
     }
 }
 
 impl Clut {
-    pub(crate) fn eval(&self, input: &[f32]) -> Vec<f32> {
+    fn eval_into(&self, input: &[f32], out: &mut [f32; 4]) -> usize {
         let channels = self.grid.len();
         // First input channel is the most significant, output channel last.
-        let mut strides = vec![0usize; channels];
+        let mut strides = [0usize; 4];
         if channels > 0 {
             strides[channels - 1] = self.output_channels;
             for channel in (0..channels - 1).rev() {
@@ -260,34 +279,26 @@ impl Clut {
         // blend of two tetrahedral slices for four inputs
         // (cmsintrp.c TetrahedralInterpFloat / Eval4InputsFloat).
         match channels {
-            3 if self.trilinear => self.eval_multilinear(input, &strides),
-            3 => self.eval_tetra3(input, &self.grid, &strides, 0),
+            3 if self.trilinear => self.eval_multilinear(input, &strides, out),
+            3 => self.eval_tetra3(input, &self.grid, &strides, 0, out),
             4 => {
                 let last = (self.grid[0] - 1) as f32;
                 let position = input[0].clamp(0.0, 1.0) * last;
                 let low = (position.floor() as usize).min(self.grid[0] - 1);
                 let rest = position - low as f32;
                 let high = if position >= last { low } else { low + 1 };
-                let first = self.eval_tetra3(
-                    &input[1..],
-                    &self.grid[1..],
-                    &strides[1..],
-                    low * strides[0],
-                );
-                let second = self.eval_tetra3(
-                    &input[1..],
-                    &self.grid[1..],
-                    &strides[1..],
-                    high * strides[0],
-                );
-                first
-                    .iter()
-                    .zip(second.iter())
-                    .map(|(y0, y1)| y0 + (y1 - y0) * rest)
-                    .collect()
+                let leading = strides[0];
+                let (input, grid, strides) = (&input[1..], &self.grid[1..], &strides[1..]);
+                let (mut first, mut second) = ([0.0f32; 4], [0.0f32; 4]);
+                self.eval_tetra3(input, grid, strides, low * leading, &mut first);
+                self.eval_tetra3(input, grid, strides, high * leading, &mut second);
+                for output in 0..self.output_channels.min(4) {
+                    out[output] = first[output] + (second[output] - first[output]) * rest;
+                }
             }
-            _ => self.eval_multilinear(input, &strides),
+            _ => self.eval_multilinear(input, &strides, out),
         }
+        self.output_channels
     }
 
     /// Tetrahedral interpolation over the last three input channels, with a
@@ -298,7 +309,8 @@ impl Clut {
         grid: &[usize],
         strides: &[usize],
         plane: usize,
-    ) -> Vec<f32> {
+        out: &mut [f32; 4],
+    ) {
         let mut base = [0usize; 3];
         let mut fraction = [0.0f32; 3];
         for channel in 0..3 {
@@ -314,8 +326,7 @@ impl Clut {
                 + (base[1] + dy).min(grid[1] - 1) * strides[1]
                 + (base[2] + dz).min(grid[2] - 1) * strides[2]
         };
-        let mut out = vec![0.0f32; self.output_channels];
-        for (output, slot) in out.iter_mut().enumerate() {
+        for output in 0..self.output_channels.min(4) {
             let sample =
                 |dx: usize, dy: usize, dz: usize| self.data.get(index_of(dx, dy, dz) + output);
             let c0 = sample(0, 0, 0);
@@ -358,14 +369,13 @@ impl Clut {
             } else {
                 (0.0, 0.0, 0.0)
             };
-            *slot = c0 + c1 * fraction[0] + c2 * fraction[1] + c3 * fraction[2];
+            out[output] = c0 + c1 * fraction[0] + c2 * fraction[1] + c3 * fraction[2];
         }
-        out
     }
 
     /// Multilinear interpolation, used for the 1- and 2-channel tables that
     /// do not occur in CMYK profiles but keep the parser total.
-    fn eval_multilinear(&self, input: &[f32], strides: &[usize]) -> Vec<f32> {
+    fn eval_multilinear(&self, input: &[f32], strides: &[usize], out: &mut [f32; 4]) {
         let channels = self.grid.len();
         let mut base = [0usize; 4];
         let mut fraction = [0.0f32; 4];
@@ -376,7 +386,7 @@ impl Clut {
             base[channel] = low;
             fraction[channel] = position - low as f32;
         }
-        let mut out = vec![0.0f32; self.output_channels];
+        out[..self.output_channels.min(4)].fill(0.0);
         let corners = 1usize << channels;
         for corner in 0..corners {
             let mut weight = 1.0f32;
@@ -394,11 +404,10 @@ impl Clut {
             if weight == 0.0 {
                 continue;
             }
-            for (output, slot) in out.iter_mut().enumerate() {
-                *slot += weight * self.data.get(index + output);
+            for output in 0..self.output_channels.min(4) {
+                out[output] += weight * self.data.get(index + output);
             }
         }
-        out
     }
 
     /// 16-bit replay of the CLUT, following lcms TetrahedralInterp16

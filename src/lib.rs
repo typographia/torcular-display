@@ -12,6 +12,7 @@ pub mod cmyk;
 pub mod cmyk_icc;
 pub mod debug;
 pub mod icc;
+mod icc_cache;
 pub mod viewport;
 
 pub use viewport::{Affine, Viewport};

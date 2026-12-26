@@ -4,12 +4,13 @@
 //! a matrix/TRC pair.  This type mirrors [CmykIccTransform] for three input
 //! channels; [crate::icc::IccTransform] stays the matrix/TRC path.
 
+use crate::icc::lab_d50_to_srgb_bytes;
 use crate::icc::lut::{
     absolute_to_relative, compensate_black, detect_black_points, detect_destination_black_points,
     forward_lut, media_white_point, parse_lut, quantize, read_u32, relative_to_absolute,
     reverse_lut, DeviceKind, Lut,
 };
-use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
+use crate::icc_cache::{pack_rgb, rgb_cache_key, unpack_rgb, IccColorCache};
 use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// A parsed RGB LUT profile: A2B (device -> PCS) and B2A (PCS -> device)
@@ -34,6 +35,9 @@ pub struct RgbLutTransform {
     dest_black: [[f32; 3]; 3],
     /// Encoded ICC version; lcms forces BPC for v4 under intent 0/2.
     version: u32,
+    /// Bounded per-transform memo of exact 8-bit RGB conversions keyed by
+    /// input, intent and BPC policy.
+    cache: IccColorCache,
 }
 
 impl RgbLutTransform {
@@ -139,6 +143,7 @@ impl RgbLutTransform {
             black,
             dest_black,
             version,
+            cache: IccColorCache::default(),
         })
     }
 
@@ -173,13 +178,23 @@ impl RgbLutTransform {
 
     /// Device RGB -> sRGB under a Bpc policy.
     pub fn apply_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
+        let key = rgb_cache_key(rgb, intent, bpc);
+        if let Some(value) = self.cache.lookup(key) {
+            return unpack_rgb(value);
+        }
+        let converted = self.apply_with_policy_uncached(rgb, intent, bpc);
+        self.cache.store(key, pack_rgb(converted));
+        converted
+    }
+
+    fn apply_with_policy_uncached(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
         let input = [
             f32::from(rgb[0]) / 255.0,
             f32::from(rgb[1]) / 255.0,
             f32::from(rgb[2]) / 255.0,
         ];
         match self.pcs_from_f32(&input, intent, bpc) {
-            Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
+            Some(lab) => lab_d50_to_srgb_bytes(lab),
             None => [0, 0, 0],
         }
     }
@@ -220,7 +235,7 @@ impl RgbLutTransform {
     /// Float-input counterpart of [apply_with_policy].
     pub fn apply_f32_with_policy(&self, rgb: &[f32], intent: u8, bpc: Bpc) -> [u8; 3] {
         match self.pcs_from_f32(rgb, intent, bpc) {
-            Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
+            Some(lab) => lab_d50_to_srgb_bytes(lab),
             None => [0, 0, 0],
         }
     }
@@ -247,9 +262,10 @@ impl RgbLutTransform {
         } else {
             lab
         };
-        let input = lut.encode_pcs(lab);
-        let output = lut.eval(&input);
-        if output.len() < 3 {
+        let mut input = [0.0f32; 4];
+        lut.encode_pcs_into(lab, &mut input);
+        let mut output = [0.0f32; 4];
+        if lut.eval_into(&input[..3], &mut output) < 3 {
             return None;
         }
         Some([
@@ -264,8 +280,9 @@ impl RgbLutTransform {
             return None;
         }
         let lut = self.forward_lut(intent)?;
-        let output = lut.eval(&rgb[..3]);
-        let lab = lut.decode_pcs(&output)?;
+        let mut output = [0.0f32; 4];
+        let len = lut.eval_into(&rgb[..3], &mut output);
+        let lab = lut.decode_pcs(&output[..len])?;
         Some(if intent == 3 {
             absolute_to_relative(lab, self.white)
         } else if bpc.enabled(SRGB_TARGET_VERSION, intent) {
@@ -301,7 +318,7 @@ impl RgbLutTransform {
 mod tests {
     use super::*;
     use crate::icc::lut::compensate_black;
-    use crate::icc::{lab_d50_to_xyz, xyz_d50_to_lab};
+    use crate::icc::xyz_d50_to_lab;
 
     fn fixed(value: f32) -> [u8; 4] {
         ((value * 65536.0).round() as i32).to_be_bytes()
@@ -922,6 +939,78 @@ mod tests {
         assert_eq!(
             transform.apply_with_options([128, 0, 0], 3, true),
             transform.apply_with_intent([128, 0, 0], 3)
+        );
+    }
+
+    #[test]
+    fn rgb_lut_cache_is_exact_bounded_and_policy_separated() {
+        use crate::icc_cache::COLOR_CACHE_SLOTS;
+
+        let samples = [
+            [0, 0, 0],
+            [1, 2, 3],
+            [128, 0, 0],
+            [255, 0, 0],
+            [64, 128, 192],
+            [255, 255, 255],
+        ];
+        for profile in [
+            v2_profile(),
+            v4_profile(),
+            mab_profile(),
+            mpet_profile(),
+            mft2_profile(),
+        ] {
+            let transform = RgbLutTransform::parse(&profile).expect("parse rgb lut");
+            for intent in [0u8, 1, 2, 3, 7] {
+                for bpc in [Bpc::Off, Bpc::On, Bpc::Default] {
+                    for rgb in samples {
+                        let want = transform.apply_with_policy_uncached(rgb, intent, bpc);
+                        assert_eq!(
+                            transform.apply_with_policy(rgb, intent, bpc),
+                            want,
+                            "first {rgb:?} intent {intent} {bpc:?}"
+                        );
+                        assert_eq!(
+                            transform.apply_with_policy(rgb, intent, bpc),
+                            want,
+                            "cached {rgb:?} intent {intent} {bpc:?}"
+                        );
+                    }
+                }
+            }
+            for index in 0..(COLOR_CACHE_SLOTS + 73) {
+                let rgb = [index as u8, (index >> 8) as u8, ((index * 73) >> 8) as u8];
+                let want = transform.apply_with_policy_uncached(rgb, 1, Bpc::Default);
+                assert_eq!(
+                    transform.apply_with_policy(rgb, 1, Bpc::Default),
+                    want,
+                    "bounded index {index}"
+                );
+            }
+            assert_eq!(transform.cache.allocated_slots(), COLOR_CACHE_SLOTS);
+            let evicted = [0u8, 0, 0];
+            assert_eq!(
+                transform.apply_with_policy(evicted, 1, Bpc::Default),
+                transform.apply_with_policy_uncached(evicted, 1, Bpc::Default)
+            );
+        }
+
+        let transform = RgbLutTransform::parse(&v4_profile()).expect("parse v4");
+        let perceptual = transform.apply_with_policy([255, 0, 0], 0, Bpc::Off);
+        let relative = transform.apply_with_policy([255, 0, 0], 1, Bpc::Off);
+        assert_ne!(perceptual, relative);
+        assert_eq!(
+            transform.apply_with_policy([255, 0, 0], 0, Bpc::Off),
+            perceptual
+        );
+        assert_eq!(
+            transform.apply_with_policy([255, 0, 0], 1, Bpc::Off),
+            relative
+        );
+        assert_eq!(
+            transform.apply_with_policy([255, 0, 0], 0, Bpc::Off),
+            transform.apply_with_policy_uncached([255, 0, 0], 0, Bpc::Off)
         );
     }
 }

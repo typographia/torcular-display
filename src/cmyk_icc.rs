@@ -6,12 +6,13 @@
 //! applies the lcms white-point rule for the absolute intent and the black
 //! point compensation used by cmsFLAGS_BLACKPOINTCOMPENSATION.
 
+use crate::icc::lab_d50_to_srgb_bytes;
 use crate::icc::lut::{
     absolute_to_relative, compensate_black, detect_black_points, detect_destination_black_points,
     forward_lut, is_absolute, media_white_point, parse_lut, quantize, read_u32,
     relative_to_absolute, reverse_lut, DeviceKind, Lut,
 };
-use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
+use crate::icc_cache::{cmyk_cache_key, pack_rgb, unpack_rgb, IccColorCache};
 use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// The RGB LUT transform lives in its own module; re-exported here so the
@@ -46,6 +47,9 @@ pub struct CmykIccTransform {
     /// Encoded ICC version (byte 8 of the header).  lcms forces BPC for a v4
     /// profile under the perceptual/saturation intent (cmscnvrt.c:1119-1135).
     version: u32,
+    /// Bounded per-transform memo of exact 8-bit CMYK -> sRGB conversions
+    /// keyed by input, intent and BPC policy.
+    cache: IccColorCache,
 }
 
 impl CmykIccTransform {
@@ -156,6 +160,7 @@ impl CmykIccTransform {
             black,
             dest_black,
             version,
+            cache: IccColorCache::default(),
         })
     }
 
@@ -188,6 +193,16 @@ impl CmykIccTransform {
 
     /// Device CMYK -> sRGB under a Bpc policy.
     pub fn apply_with_policy(&self, cmyk: [u8; 4], intent: u8, bpc: Bpc) -> [u8; 3] {
+        let key = cmyk_cache_key(cmyk, intent, bpc);
+        if let Some(value) = self.cache.lookup(key) {
+            return unpack_rgb(value);
+        }
+        let converted = self.apply_with_policy_uncached(cmyk, intent, bpc);
+        self.cache.store(key, pack_rgb(converted));
+        converted
+    }
+
+    fn apply_with_policy_uncached(&self, cmyk: [u8; 4], intent: u8, bpc: Bpc) -> [u8; 3] {
         let input = [
             f32::from(cmyk[0]) / 255.0,
             f32::from(cmyk[1]) / 255.0,
@@ -195,7 +210,7 @@ impl CmykIccTransform {
             f32::from(cmyk[3]) / 255.0,
         ];
         match self.pcs_with_policy(&input, intent, bpc) {
-            Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
+            Some(lab) => lab_d50_to_srgb_bytes(lab),
             // No forward (A2B) table: fall back to the device formula rather
             // than painting the image black.
             None => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
@@ -239,7 +254,9 @@ impl CmykIccTransform {
             return None;
         }
         let lut = self.forward_lut(intent)?;
-        let lab = lut.decode_pcs(&lut.eval(&cmyk[..4]))?;
+        let mut output = [0.0f32; 4];
+        let len = lut.eval_into(&cmyk[..4], &mut output);
+        let lab = lut.decode_pcs(&output[..len])?;
         Some(if is_absolute(intent) {
             absolute_to_relative(lab, self.white)
         } else if bpc.enabled(SRGB_TARGET_VERSION, intent) {
@@ -278,7 +295,7 @@ impl CmykIccTransform {
     /// Float-input counterpart of [apply_with_policy].
     pub fn apply_f32_with_policy(&self, cmyk: &[f32], intent: u8, bpc: Bpc) -> [u8; 3] {
         match self.pcs_with_policy(cmyk, intent, bpc) {
-            Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
+            Some(lab) => lab_d50_to_srgb_bytes(lab),
             None => {
                 let values = [
                     cmyk.first().copied().unwrap_or(0.0),
@@ -331,9 +348,10 @@ impl CmykIccTransform {
         } else {
             lab
         };
-        let input = lut.encode_pcs(lab);
-        let output = lut.eval(&input);
-        if output.len() < 4 {
+        let mut input = [0.0f32; 4];
+        lut.encode_pcs_into(lab, &mut input);
+        let mut output = [0.0f32; 4];
+        if lut.eval_into(&input[..3], &mut output) < 4 {
             return None;
         }
         Some([output[0], output[1], output[2], output[3]])
@@ -1415,6 +1433,84 @@ mod tests {
         assert_eq!(
             into_v2,
             CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Off).unwrap()
+        );
+    }
+
+    #[test]
+    fn cmyk_lut_cache_is_exact_bounded_and_policy_separated() {
+        use crate::icc_cache::COLOR_CACHE_SLOTS;
+
+        let table = |level: u8| {
+            let clut = clut_constant_u8(3, 2, 4, [level, 128, 128, 0]);
+            mft1_tag(4, 3, 2, &clut)
+        };
+        let profile = build_profile(
+            0x0430_0000,
+            b"CMYK",
+            b"Lab ",
+            &[
+                (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
+                (b"A2B0", table(0)),
+                (b"A2B1", table(128)),
+                (b"A2B2", table(255)),
+            ],
+        );
+        let transform = CmykIccTransform::parse(&profile).expect("parse cmyk lut");
+        let samples = [
+            [0, 0, 0, 0],
+            [255, 0, 0, 0],
+            [128, 64, 32, 16],
+            [0, 0, 0, 255],
+            [10, 20, 30, 40],
+        ];
+        for intent in [0u8, 1, 2, 3, 7] {
+            for bpc in [Bpc::Off, Bpc::On, Bpc::Default] {
+                for cmyk in samples {
+                    let want = transform.apply_with_policy_uncached(cmyk, intent, bpc);
+                    assert_eq!(
+                        transform.apply_with_policy(cmyk, intent, bpc),
+                        want,
+                        "first {cmyk:?} intent {intent} {bpc:?}"
+                    );
+                    assert_eq!(
+                        transform.apply_with_policy(cmyk, intent, bpc),
+                        want,
+                        "cached {cmyk:?} intent {intent} {bpc:?}"
+                    );
+                }
+            }
+        }
+        let perceptual = transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Off);
+        let relative = transform.apply_with_policy([0, 0, 0, 0], 1, Bpc::Off);
+        assert_ne!(perceptual, relative);
+        assert_eq!(
+            transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Off),
+            perceptual
+        );
+        assert_eq!(
+            transform.apply_with_policy([0, 0, 0, 0], 1, Bpc::Off),
+            relative
+        );
+
+        for index in 0..(COLOR_CACHE_SLOTS + 73) {
+            let cmyk = [
+                index as u8,
+                (index >> 8) as u8,
+                ((index * 37) >> 8) as u8,
+                (index % 251) as u8,
+            ];
+            let want = transform.apply_with_policy_uncached(cmyk, 1, Bpc::Default);
+            assert_eq!(
+                transform.apply_with_policy(cmyk, 1, Bpc::Default),
+                want,
+                "bounded index {index}"
+            );
+        }
+        assert_eq!(transform.cache.allocated_slots(), COLOR_CACHE_SLOTS);
+        let evicted = [0u8, 0, 0, 0];
+        assert_eq!(
+            transform.apply_with_policy(evicted, 1, Bpc::Default),
+            transform.apply_with_policy_uncached(evicted, 1, Bpc::Default)
         );
     }
 }

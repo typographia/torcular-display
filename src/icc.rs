@@ -13,6 +13,7 @@ pub mod rgb_lut;
 pub use rgb_lut::RgbLutTransform;
 
 use crate::icc::lut::compensate_black_xyz;
+use crate::icc_cache::CachedTable;
 use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// D50-adapted linear sRGB matrix (Bradford adaptation), as used by lcms.
@@ -55,6 +56,11 @@ impl ToneCurve {
     }
 }
 
+struct MatrixTables {
+    linear: [[f32; 256]; 3],
+    combined: [[f32; 3]; 3],
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct IccTransform {
     curves: [ToneCurve; 3],
@@ -73,6 +79,9 @@ pub struct IccTransform {
     /// already in the output space, and the per-pixel TRC/matrix/encode chain
     /// is pure overhead on every image scan.
     identity: bool,
+    /// Per-transform 8-bit TRC tables and the combined D50->sRGB matrix,
+    /// built once on first use and shared by clones of this transform.
+    tables: CachedTable<MatrixTables>,
 }
 
 /// The sRGB encode table is profile-independent; build it once per process.
@@ -164,6 +173,7 @@ impl IccTransform {
             matrix,
             black: [0.0; 3],
             identity: false,
+            tables: CachedTable::new(),
         };
         transform.black = transform.detect_black_point();
         // Detect the common "device RGB is sRGB" profile (an sRGB
@@ -211,22 +221,45 @@ impl IccTransform {
             return rgb;
         }
         let xyz = self.xyz_with_policy(rgb, intent, bpc);
+        let tables = srgb_tables();
         let mut out = [0u8; 3];
         for (channel, value) in out.iter_mut().enumerate() {
             let linear_srgb = D50_TO_SRGB[channel][0] * xyz[0]
                 + D50_TO_SRGB[channel][1] * xyz[1]
                 + D50_TO_SRGB[channel][2] * xyz[2];
-            *value = encode_srgb(linear_srgb);
+            *value = encode_with_tables(linear_srgb, tables);
         }
         out
     }
 
+    #[inline]
+    fn tables(&self) -> &MatrixTables {
+        self.tables.get_or_init(|| {
+            let mut linear = [[0.0f32; 256]; 3];
+            for (channel, curve) in self.curves.iter().enumerate() {
+                for (value, slot) in linear[channel].iter_mut().enumerate() {
+                    *slot = curve.linearize(value as u8);
+                }
+            }
+            let mut combined = [[0.0f32; 3]; 3];
+            for (row, out) in combined.iter_mut().enumerate() {
+                for (column, slot) in out.iter_mut().enumerate() {
+                    *slot = D50_TO_SRGB[row][0] * self.matrix[0][column]
+                        + D50_TO_SRGB[row][1] * self.matrix[1][column]
+                        + D50_TO_SRGB[row][2] * self.matrix[2][column];
+                }
+            }
+            MatrixTables { linear, combined }
+        })
+    }
+
     /// Device RGB -> D50 XYZ (0..1), after the optional BPC layer.
     fn xyz_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [f32; 3] {
+        let tables = self.tables();
         let linear = [
-            self.curves[0].linearize(rgb[0]),
-            self.curves[1].linearize(rgb[1]),
-            self.curves[2].linearize(rgb[2]),
+            tables.linear[0][usize::from(rgb[0])],
+            tables.linear[1][usize::from(rgb[1])],
+            tables.linear[2][usize::from(rgb[2])],
         ];
         let mut xyz = [0.0f32; 3];
         for (row, value) in xyz.iter_mut().enumerate() {
@@ -274,38 +307,10 @@ impl IccTransform {
     /// per-pixel work is then three lookups, a 3x3 matrix and three table
     /// lookups.
     pub fn apply_rgba(&self, rgba: &mut [u8]) {
-        let mut linear = [[0.0f32; 256]; 3];
-        for (channel, curve) in self.curves.iter().enumerate() {
-            for (value, slot) in linear[channel].iter_mut().enumerate() {
-                *slot = curve.linearize(value as u8);
-            }
-        }
-        let tables = srgb_tables();
-        let encode = &tables.encode;
-        let flat = &tables.flat;
-        let index_of = |linear_srgb: f32| {
-            // Positive values only; truncating after +0.5 avoids a libm
-            // `roundf` call in the per-channel inner loop.
-            (linear_srgb.clamp(0.0, 1.0) * ENCODE_STEPS as f32 + 0.5) as usize
-        };
-        let encode_exact = |linear_srgb: f32| -> u8 {
-            let index = index_of(linear_srgb);
-            // A flat bucket has the same byte at its two neighbours, so every
-            // value in it rounds there too.  Boundary buckets use the exact
-            // formula, which keeps the LUT lossless.
-            if index < ENCODE_STEPS && flat[index >> 3] & (1 << (index & 7)) != 0 {
-                return encode[index];
-            }
-            encode_srgb(linear_srgb)
-        };
-        let mut combined = [[0.0f32; 3]; 3];
-        for (row, out) in combined.iter_mut().enumerate() {
-            for (column, slot) in out.iter_mut().enumerate() {
-                *slot = D50_TO_SRGB[row][0] * self.matrix[0][column]
-                    + D50_TO_SRGB[row][1] * self.matrix[1][column]
-                    + D50_TO_SRGB[row][2] * self.matrix[2][column];
-            }
-        }
+        let tables = self.tables();
+        let linear = &tables.linear;
+        let combined = &tables.combined;
+        let srgb = srgb_tables();
         // Split the matrix pass from the table pass in small blocks: the
         // matrix loop has no data-dependent lookups and can be scheduled by
         // the compiler, while the encode pass keeps the table hot.
@@ -323,7 +328,7 @@ impl IccTransform {
             }
             for (index, pixel) in pixels.iter_mut().enumerate() {
                 for channel in 0..3 {
-                    pixel[channel] = encode_exact(values[index][channel]);
+                    pixel[channel] = encode_with_tables(values[index][channel], srgb);
                 }
             }
         }
@@ -571,6 +576,17 @@ fn encode_srgb(linear: f32) -> u8 {
     (encoded.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// Exact sRGB byte for a linear channel: flat table buckets answer directly,
+/// boundary buckets fall back to the exact formula.
+#[inline]
+fn encode_with_tables(linear_srgb: f32, tables: &SrgbTables) -> u8 {
+    let index = (linear_srgb.clamp(0.0, 1.0) * ENCODE_STEPS as f32 + 0.5) as usize;
+    if index < ENCODE_STEPS && tables.flat[index >> 3] & (1 << (index & 7)) != 0 {
+        return tables.encode[index];
+    }
+    encode_srgb(linear_srgb)
+}
+
 // ---------------------------------------------------------------------------
 // Shared colour primitives for LUT-based (CMYK and Gray) ICC profiles.
 // ---------------------------------------------------------------------------
@@ -630,14 +646,28 @@ pub(crate) fn xyz_d50_to_srgb_f32(xyz: [f32; 3]) -> [f32; 3] {
     out
 }
 
-/// CIE Lab (D50) -> encoded sRGB in [0, 1].
-pub(crate) fn lab_d50_to_srgb_f32(lab: [f32; 3]) -> [f32; 3] {
-    xyz_d50_to_srgb_f32(lab_d50_to_xyz(lab))
-}
-
 /// Quantise encoded sRGB in [0, 1] to bytes, rounding at the midpoint.
 pub(crate) fn srgb_bytes(rgb: [f32; 3]) -> [u8; 3] {
     rgb.map(|channel| (channel * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// D50 XYZ -> sRGB bytes using the exact encode table, equivalent to
+/// `srgb_bytes(xyz_d50_to_srgb_f32(xyz))` without the three `powf` calls.
+pub(crate) fn xyz_d50_to_srgb_bytes(xyz: [f32; 3]) -> [u8; 3] {
+    let tables = srgb_tables();
+    let mut out = [0u8; 3];
+    for (channel, value) in out.iter_mut().enumerate() {
+        let linear = D50_TO_SRGB[channel][0] * xyz[0]
+            + D50_TO_SRGB[channel][1] * xyz[1]
+            + D50_TO_SRGB[channel][2] * xyz[2];
+        *value = encode_with_tables(linear, tables);
+    }
+    out
+}
+
+/// CIE Lab (D50) -> sRGB bytes using the exact encode table.
+pub(crate) fn lab_d50_to_srgb_bytes(lab: [f32; 3]) -> [u8; 3] {
+    xyz_d50_to_srgb_bytes(lab_d50_to_xyz(lab))
 }
 
 /// The Lab clipping lcms applies to a detected black point
@@ -831,6 +861,12 @@ fn eval_parametric(kind: u8, params: &[f32], x: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GrayTables {
+    without_bpc: CachedTable<[[u8; 3]; 256]>,
+    with_bpc: CachedTable<[[u8; 3]; 256]>,
+}
+
 /// A parsed Gray profile's kTRC transform (Gray -> Lab/sRGB).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrayTransform {
@@ -839,6 +875,8 @@ pub struct GrayTransform {
     /// the way lcms clips a detected point (cmssamp.c:64-147).  Zero for an
     /// ordinary gamma or zero-anchored table curve.
     black: [f32; 3],
+    /// Exact 8-bit kTRC+kBPC->sRGB tables for the two effective BPC states.
+    tables: GrayTables,
 }
 
 impl GrayTransform {
@@ -862,6 +900,7 @@ impl GrayTransform {
             let mut transform = Self {
                 curve,
                 black: [0.0; 3],
+                tables: GrayTables::default(),
             };
             transform.black = transform.detect_black_point();
             return Some(transform);
@@ -872,7 +911,7 @@ impl GrayTransform {
     /// kTRC -> linear Y -> D50 XYZ (white point scaled by Y) -> sRGB, with no
     /// black point compensation ([Bpc::Off]); see [IccTransform::apply].
     pub fn apply(&self, gray: u8) -> [u8; 3] {
-        srgb_bytes(xyz_d50_to_srgb_f32(self.xyz(gray)))
+        self.apply_with_policy(gray, 0, Bpc::Off)
     }
 
     /// kTRC -> linear Y -> D50 XYZ -> Lab (v4 scale).
@@ -882,7 +921,7 @@ impl GrayTransform {
 
     /// Same conversion from a 0..1 sample, without the 8-bit round trip.
     pub fn apply_f32(&self, gray: f32) -> [u8; 3] {
-        srgb_bytes(xyz_d50_to_srgb_f32(self.xyz_f32(gray)))
+        xyz_d50_to_srgb_bytes(self.xyz_f32(gray))
     }
 
     /// 0..1 gray -> PCS Lab (v4 scale).
@@ -895,7 +934,27 @@ impl GrayTransform {
     /// the compensating layer is the same one [IccTransform] uses: the
     /// detected black point to the destination's zero, D50 fixed.
     pub fn apply_with_policy(&self, gray: u8, intent: u8, bpc: Bpc) -> [u8; 3] {
-        srgb_bytes(xyz_d50_to_srgb_f32(self.xyz_with_policy(gray, intent, bpc)))
+        let apply_bpc = bpc.enabled(SRGB_TARGET_VERSION, intent);
+        self.gray_table(apply_bpc)[usize::from(gray)]
+    }
+
+    fn gray_table(&self, apply_bpc: bool) -> &[[u8; 3]; 256] {
+        let table = if apply_bpc {
+            &self.tables.with_bpc
+        } else {
+            &self.tables.without_bpc
+        };
+        table.get_or_init(|| {
+            let mut bytes = [[0u8; 3]; 256];
+            for value in 0..=255u8 {
+                let mut xyz = self.xyz(value);
+                if apply_bpc {
+                    xyz = compensate_black_xyz(xyz, self.black, [0.0; 3]);
+                }
+                bytes[usize::from(value)] = srgb_bytes(xyz_d50_to_srgb_f32(xyz));
+            }
+            bytes
+        })
     }
 
     /// kTRC -> PCS Lab (v4 scale) under a [Bpc] policy.
@@ -905,9 +964,7 @@ impl GrayTransform {
 
     /// 0..1 gray -> sRGB under a [Bpc] policy, without the 8-bit round trip.
     pub fn apply_f32_with_policy(&self, gray: f32, intent: u8, bpc: Bpc) -> [u8; 3] {
-        srgb_bytes(xyz_d50_to_srgb_f32(
-            self.xyz_f32_with_policy(gray, intent, bpc),
-        ))
+        xyz_d50_to_srgb_bytes(self.xyz_f32_with_policy(gray, intent, bpc))
     }
 
     /// 0..1 gray -> PCS Lab (v4 scale) under a [Bpc] policy.
@@ -1479,6 +1536,248 @@ mod tests {
             {
                 assert_eq!(pixel, want, "pixel {index}, policy {bpc:?}");
             }
+        }
+    }
+
+    #[test]
+    fn exact_encode_lut_matches_srgb_formula() {
+        let tables = srgb_tables();
+        for index in 0..=ENCODE_STEPS {
+            let linear = index as f32 / ENCODE_STEPS as f32;
+            assert_eq!(
+                encode_with_tables(linear, tables),
+                encode_srgb(linear),
+                "table grid {index}"
+            );
+        }
+        let mut state = 0x1234_5678u32;
+        for _ in 0..200_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let linear = f32::from_bits((state >> 9) & 0x3f7f_ffff);
+            let linear = linear.clamp(0.0, 1.0);
+            assert_eq!(
+                encode_with_tables(linear, tables),
+                encode_srgb(linear),
+                "random {linear}"
+            );
+        }
+        for linear in [
+            -1.0f32,
+            0.0,
+            1.0e-7,
+            1.0e-5,
+            0.003_130_8,
+            0.5,
+            0.999_999_9,
+            1.0,
+            2.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                encode_with_tables(linear, tables),
+                encode_srgb(linear),
+                "edge {linear}"
+            );
+        }
+        let samples = [
+            [0.0f32, 0.0, 0.0],
+            [0.0001, 0.003, 0.05],
+            [0.1, 0.2, 0.3],
+            [0.45, 0.5, 0.55],
+            [0.9642, 1.0, 0.8249],
+            [1.2, 1.0, 0.8],
+        ];
+        for xyz in samples {
+            assert_eq!(
+                xyz_d50_to_srgb_bytes(xyz),
+                srgb_bytes(xyz_d50_to_srgb_f32(xyz)),
+                "xyz {xyz:?}"
+            );
+        }
+        let labs = [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 2.0, -3.0],
+            [50.196_081, 0.0, 0.0],
+            [50.0, -40.0, 30.0],
+            [100.0, 0.0, 0.0],
+        ];
+        for lab in labs {
+            assert_eq!(
+                lab_d50_to_srgb_bytes(lab),
+                srgb_bytes(xyz_d50_to_srgb_f32(lab_d50_to_xyz(lab))),
+                "lab {lab:?}"
+            );
+        }
+        let mut state = 0x9e37_79b9u32;
+        for _ in 0..10_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let lab = [
+                ((state >> 16) & 0xff) as f32 / 2.55,
+                ((state >> 8) & 0xff) as f32 - 128.0,
+                (state & 0xff) as f32 - 128.0,
+            ];
+            let linear = [
+                ((state >> 12) & 0xffff) as f32 / 65535.0,
+                ((state >> 4) & 0xffff) as f32 / 65535.0,
+                (state & 0xffff) as f32 / 65535.0,
+            ];
+            for linear in linear {
+                let old = {
+                    let value = linear.clamp(0.0, 1.0);
+                    let encoded = if value <= 0.003_130_8 {
+                        12.92 * value
+                    } else {
+                        1.055 * value.powf(1.0 / 2.4) - 0.055
+                    };
+                    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                assert_eq!(
+                    encode_with_tables(linear, tables),
+                    old,
+                    "old encode {linear}"
+                );
+            }
+            assert_eq!(
+                lab_d50_to_srgb_bytes(lab),
+                srgb_bytes(xyz_d50_to_srgb_f32(lab_d50_to_xyz(lab))),
+                "random lab {lab:?}"
+            );
+        }
+    }
+
+    fn matrix_reference(transform: &IccTransform, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
+        if transform.identity {
+            return rgb;
+        }
+        let linear = [
+            transform.curves[0].linearize(rgb[0]),
+            transform.curves[1].linearize(rgb[1]),
+            transform.curves[2].linearize(rgb[2]),
+        ];
+        let mut xyz = [0.0f32; 3];
+        for (row, value) in xyz.iter_mut().enumerate() {
+            *value = transform.matrix[row][0] * linear[0]
+                + transform.matrix[row][1] * linear[1]
+                + transform.matrix[row][2] * linear[2];
+        }
+        if bpc.enabled(SRGB_TARGET_VERSION, intent) {
+            xyz = compensate_black_xyz(xyz, transform.black, [0.0; 3]);
+        }
+        let mut out = [0u8; 3];
+        for (channel, value) in out.iter_mut().enumerate() {
+            let linear_srgb = D50_TO_SRGB[channel][0] * xyz[0]
+                + D50_TO_SRGB[channel][1] * xyz[1]
+                + D50_TO_SRGB[channel][2] * xyz[2];
+            *value = encode_srgb(linear_srgb);
+        }
+        out
+    }
+
+    #[test]
+    fn cached_matrix_tables_match_per_pixel_reference() {
+        let profiles = [
+            shaper_profile(0x0420_0000, &lifted_trc()),
+            shaper_profile(0x0420_0000, &heavy_trc()),
+            shaper_profile(0x0210_0000, &curv_gamma(2.2)),
+        ];
+        let samples = [0u8, 1, 32, 128, 255];
+        for profile in profiles {
+            let transform = IccTransform::parse(&profile).expect("parse shaper");
+            for intent in 0..=4u8 {
+                for bpc in [Bpc::Off, Bpc::On, Bpc::Default] {
+                    for r in samples {
+                        for g in samples {
+                            for b in samples {
+                                let rgb = [r, g, b];
+                                let want = matrix_reference(&transform, rgb, intent, bpc);
+                                assert_eq!(
+                                    transform.apply_with_policy(rgb, intent, bpc),
+                                    want,
+                                    "{rgb:?} intent {intent} {bpc:?}"
+                                );
+                                // Second call is the cached-table hit path.
+                                assert_eq!(
+                                    transform.apply_with_policy(rgb, intent, bpc),
+                                    want,
+                                    "cached {rgb:?} intent {intent} {bpc:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rgba = Vec::new();
+            for r in samples {
+                for g in samples {
+                    for b in samples {
+                        rgba.extend_from_slice(&[r, g, b, 17]);
+                    }
+                }
+            }
+            let want: Vec<[u8; 4]> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| {
+                    let rgb =
+                        matrix_reference(&transform, [pixel[0], pixel[1], pixel[2]], 1, Bpc::On);
+                    [rgb[0], rgb[1], rgb[2], pixel[3]]
+                })
+                .collect();
+            let mut once = rgba.clone();
+            transform.apply_rgba_with_policy(&mut once, 1, Bpc::On);
+            let mut twice = rgba;
+            transform.apply_rgba_with_policy(&mut twice, 1, Bpc::On);
+            assert_eq!(
+                once.as_chunks::<4>().0,
+                want.as_slice(),
+                "apply_rgba_with_policy reference"
+            );
+            assert_eq!(once, twice, "cached tables keep apply_rgba stable");
+        }
+    }
+
+    #[test]
+    fn cached_gray_tables_match_float_reference() {
+        let profiles = [
+            gray_profile_version(0x0420_0000, &lifted_trc()),
+            gray_profile_version(0x0210_0000, &curv_gamma(2.2)),
+        ];
+        for profile in profiles {
+            let transform = GrayTransform::parse(&profile).expect("parse gray");
+            for intent in 0..=4u8 {
+                for bpc in [Bpc::Off, Bpc::On, Bpc::Default] {
+                    for gray in 0..=255u8 {
+                        let mut xyz = transform.xyz(gray);
+                        if bpc.enabled(SRGB_TARGET_VERSION, intent) {
+                            xyz = compensate_black_xyz(xyz, transform.black, [0.0; 3]);
+                        }
+                        let want = srgb_bytes(xyz_d50_to_srgb_f32(xyz));
+                        assert_eq!(
+                            transform.apply_with_policy(gray, intent, bpc),
+                            want,
+                            "gray {gray} intent {intent} {bpc:?}"
+                        );
+                    }
+                    for gray in [0.0f32, 0.000_976_562_5, 0.25, 0.5, 0.75, 1.0] {
+                        let mut xyz = transform.xyz_f32(gray);
+                        if bpc.enabled(SRGB_TARGET_VERSION, intent) {
+                            xyz = compensate_black_xyz(xyz, transform.black, [0.0; 3]);
+                        }
+                        let want = srgb_bytes(xyz_d50_to_srgb_f32(xyz));
+                        assert_eq!(
+                            transform.apply_f32_with_policy(gray, intent, bpc),
+                            want,
+                            "gray f32 {gray} intent {intent} {bpc:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                transform.apply(77),
+                transform.apply_with_policy(77, 0, Bpc::Off)
+            );
         }
     }
 }
